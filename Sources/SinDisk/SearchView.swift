@@ -143,7 +143,7 @@ struct SearchView: View {
 
     private func addToTray(_ ids: Set<SearchHit.ID>) {
         for hit in model.searchResults where ids.contains(hit.id) {
-            model.addToTray(path: hit.path, size: hit.size, isDirectory: hit.isDirectory)
+            model.addToTray(path: hit.path, size: hit.size, isDirectory: hit.isDirectory, identity: hit.identity)
         }
         model.section = .map
     }

@@ -41,7 +41,7 @@ public enum CleanupCategory: String, CaseIterable, Codable, Sendable, Identifiab
         switch self {
         case .caches: return "Приложения создадут их заново при необходимости."
         case .logs: return "Журналы работы программ и отчёты о сбоях."
-        case .trash: return "Удаляется окончательно, без возможности отмены."
+        case .trash: return "Файлы из Корзины будут удалены окончательно."
         case .xcode: return "DerivedData пересобирается; архивы и DeviceSupport — по выбору."
         case .devCaches: return "npm, Gradle, Cargo и другие менеджеры пакетов скачают заново."
         case .nodeModules: return "Восстанавливаются командой npm install в проекте."
@@ -56,9 +56,9 @@ public enum CleanupCategory: String, CaseIterable, Codable, Sendable, Identifiab
 
     public var risk: Risk {
         switch self {
-        case .caches, .logs, .trash: return .low
+        case .caches, .logs: return .low
         case .xcode, .devCaches, .nodeModules, .installers, .oldDownloads, .leftovers: return .medium
-        case .largeFiles, .oldFiles, .iosBackups: return .high
+        case .trash, .largeFiles, .oldFiles, .iosBackups: return .high
         }
     }
 
@@ -75,8 +75,11 @@ public struct Candidate: Identifiable, Hashable, Sendable {
     public let note: String?
     public let modified: Date?
     public let isDirectory: Bool
+    public let identity: FileIdentity?
+    public let contents: [String: FileIdentity]?
 
     public var name: String { (path as NSString).lastPathComponent }
+    public var canConfirm: Bool { identity != nil && (!isDirectory || contents != nil) }
 }
 
 public struct CategoryResult: Identifiable, Sendable {
@@ -154,7 +157,7 @@ public struct Analyzer: Sendable {
                      note: running ? "Приложение запущено — закройте его перед очисткой" : nil))
         }
         for c in children("Library/Logs", tree) { add(make(c, .logs, selected: true)) }
-        for c in children(".Trash", tree) { add(make(c, .trash, selected: true)) }
+        for c in children(".Trash", tree) { add(make(c, .trash, selected: false)) }
 
         for c in children("Library/Developer/Xcode/DerivedData", tree) {
             add(make(c, .xcode, selected: true, note: "DerivedData"))
@@ -209,6 +212,7 @@ public struct Analyzer: Sendable {
 
     private func walkTree(_ tree: FileNode, now: Date, add: (Candidate?) -> Void) {
         let homeLibrary = home + "/Library"
+        let homeTrash = home + "/.Trash"
         let ageCutoff = now.addingTimeInterval(-settings.oldFileAge)
         var large: [FileNode] = []
         var old: [FileNode] = []
@@ -216,6 +220,8 @@ public struct Analyzer: Sendable {
 
         while let item = stack.popLast() {
             let (dir, dirPath) = item
+            // Корзина представлена только в категории окончательного удаления.
+            guard !SafetyGuard.isInside(dirPath, homeTrash) else { continue }
             let inHome = SafetyGuard.isInside(dirPath, home)
             let inLibrary = SafetyGuard.isInside(dirPath, homeLibrary)
             let hidden = dirPath.contains("/.")
@@ -270,9 +276,12 @@ public struct Analyzer: Sendable {
     private func make(_ n: FileNode, _ category: CleanupCategory, selected: Bool, note: String? = nil) -> Candidate? {
         let p = n.path
         guard safety.check(p).isAllowed else { return nil }
+        let contents = n.directorySnapshotUnlocked()
         return Candidate(
-            path: p, size: n.size, category: category, selectedByDefault: selected,
-            note: note, modified: n.modified, isDirectory: n.isDirectory
+            path: p, size: n.size, category: category,
+            selectedByDefault: selected && n.identity != nil && (!n.isDirectory || contents != nil),
+            note: note, modified: n.modified, isDirectory: n.isDirectory, identity: n.identity,
+            contents: contents
         )
     }
 

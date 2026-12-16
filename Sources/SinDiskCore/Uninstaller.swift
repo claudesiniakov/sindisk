@@ -37,8 +37,12 @@ public struct AppFile: Identifiable, Hashable, Sendable {
     public let size: Int64
     public let kind: Kind
     public let isDirectory: Bool
+    public let selectedByDefault: Bool
+    public let identity: FileIdentity?
+    public let contents: [String: FileIdentity]?
 
     public var name: String { (path as NSString).lastPathComponent }
+    public var canConfirm: Bool { identity != nil && (!isDirectory || contents != nil) }
 }
 
 /// Поиск установленных приложений и всего, что они оставляют в ~/Library.
@@ -115,10 +119,7 @@ public struct AppUninstaller: Sendable {
 
     /// Бандл приложения и связанные с ним файлы в ~/Library.
     public func files(for app: InstalledApp) -> [AppFile] {
-        var out: [AppFile] = [
-            AppFile(path: app.path, size: app.bundleSize > 0 ? app.bundleSize : Self.size(of: app.path),
-                    kind: .bundle, isDirectory: true),
-        ]
+        var out = [Self.file(app.path, kind: .bundle, selectedByDefault: true)]
         let fm = FileManager.default
         let library = home + "/Library"
         let bid = app.bundleID.lowercased()
@@ -128,7 +129,13 @@ public struct AppUninstaller: Sendable {
             let dir = library + "/" + rel
             guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
             for entry in entries where Self.matches(entry, names: names, bundleID: bid, allowPrefix: allowPrefix) {
-                out.append(Self.file(dir + "/" + entry, kind: kind))
+                let name = entry.lowercased()
+                let exactID = switch kind {
+                case .preferences, .launchAgent: name == bid || name == bid + ".plist"
+                case .savedState: name == bid || name == bid + ".savedstate"
+                default: name == bid
+                }
+                out.append(Self.file(dir + "/" + entry, kind: kind, selectedByDefault: exactID))
             }
         }
         // Общие контейнеры называются «TEAMID.bundle.id» или «group.bundle.id».
@@ -147,16 +154,23 @@ public struct AppUninstaller: Sendable {
         return allowPrefix && e.hasPrefix(bundleID + ".")
     }
 
-    static func file(_ path: String, kind: AppFile.Kind) -> AppFile {
-        var isDir: ObjCBool = false
-        FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
-        return AppFile(path: path, size: size(of: path), kind: kind, isDirectory: isDir.boolValue)
+    static func file(_ path: String, kind: AppFile.Kind, selectedByDefault: Bool = false) -> AppFile {
+        let identity = FileIdentity.read(at: path)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let isDirectory = attrs?[.type] as? FileAttributeType == .typeDirectory
+        let tree = isDirectory ? DiskScanner().scan(path: path) : nil
+        return AppFile(path: path, size: tree?.size ?? fileSize(at: path), kind: kind, isDirectory: isDirectory,
+                       selectedByDefault: selectedByDefault, identity: identity, contents: tree?.directorySnapshot())
     }
 
     static func size(of path: String) -> Int64 {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir) else { return 0 }
         if isDir.boolValue { return DiskScanner().scan(path: path).size }
+        return fileSize(at: path)
+    }
+
+    private static func fileSize(at path: String) -> Int64 {
         let v = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey])
         return Int64(v?.totalFileAllocatedSize ?? v?.fileAllocatedSize ?? 0)
     }

@@ -64,6 +64,19 @@ final class SearchTests: XCTestCase {
 
         XCTAssertTrue(SearchEngine.search(root: root, query: SearchQuery.parse("")).isEmpty)
     }
+
+    func testExclusionAloneFiltersFilesAndInvalidRegexStopsSearch() throws {
+        let t = try TempTree()
+        try t.file("keep.txt", bytes: 128)
+        try t.file("exclude/hidden.txt", bytes: 128)
+        let tree = DiskScanner().scan(path: t.root)
+
+        let excluded = SearchQuery.parse("-in:\(t.root)/exclude")
+        XCTAssertEqual(SearchEngine.search(root: tree, query: excluded).map(\.name), ["keep.txt"])
+        let invalid = SearchQuery.parse("type:file /[/")
+        XCTAssertFalse(invalid.errors.isEmpty)
+        XCTAssertTrue(SearchEngine.search(root: tree, query: invalid).isEmpty)
+    }
 }
 
 final class LayoutTests: XCTestCase {
@@ -142,5 +155,23 @@ final class AnalyzerTests: XCTestCase {
         XCTAssertEqual(results[.largeFiles]?.items.first?.name, "huge.mov")
         XCTAssertEqual(results[.leftovers]?.items.first?.name, "com.gone.app")
         XCTAssertNil(results[.trash])
+    }
+
+    func testTrashRequiresExplicitSelectionAndAvoidsDoubleCounting() throws {
+        let t = try TempTree()
+        try t.file(".Trash/large.bin", bytes: 24_000)
+        try t.file(".Trash/archive/other.bin", bytes: 24_000)
+        try t.file("Downloads/large.bin", bytes: 24_000)
+        let tree = DiskScanner().scan(path: t.root)
+        let analyzer = Analyzer(home: t.root, settings: AnalyzerSettings(largeFileBytes: 4_096))
+        let categories = analyzer.analyze(tree: tree)
+        let trash = try XCTUnwrap(categories.first { $0.category == .trash })
+        let largeFiles = try XCTUnwrap(categories.first { $0.category == .largeFiles })
+
+        XCTAssertEqual(trash.items.count, 2)
+        XCTAssertTrue(trash.items.allSatisfy { !$0.selectedByDefault })
+        XCTAssertTrue(trash.category.deletesPermanently)
+        XCTAssertEqual(trash.category.risk, .high)
+        XCTAssertEqual(largeFiles.items.map(\.path), [t.root + "/Downloads/large.bin"])
     }
 }

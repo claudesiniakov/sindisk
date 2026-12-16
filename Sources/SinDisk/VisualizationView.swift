@@ -38,10 +38,11 @@ struct HoverTarget: Equatable {
 
 struct VisualizationView: View {
     @Environment(AppModel.self) private var model
-    @AppStorage("mapMode") private var mode: MapMode = .sunburst
+    @AppStorage("mapMode") private var mode: MapMode = .treemap
     @AppStorage("colorMode") private var colorMode: ColorMode = .type
     @State private var hovered: HoverTarget?
     @State private var hoverPoint: CGPoint = .zero
+    @State private var selectedNode: FileNode?
 
     var body: some View {
         if let root = model.root {
@@ -57,12 +58,12 @@ struct VisualizationView: View {
                         switch mode {
                         case .sunburst:
                             SunburstView(focus: focus, colorMode: colorMode, version: model.treeVersion,
-                                         hovered: $hovered, hoverPoint: $hoverPoint)
+                                         hovered: $hovered, hoverPoint: $hoverPoint, selection: $selectedNode)
                         case .treemap:
                             TreemapView(focus: focus, colorMode: colorMode, version: model.treeVersion,
-                                        hovered: $hovered, hoverPoint: $hoverPoint)
+                                        hovered: $hovered, hoverPoint: $hoverPoint, selection: $selectedNode)
                         case .list:
-                            NodeListView(focus: focus)
+                            NodeListView(focus: focus, selection: $selectedNode)
                         }
                         if mode != .list, let h = hovered {
                             GeometryReader { geo in
@@ -76,6 +77,8 @@ struct VisualizationView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contextMenu { mapContextMenu }
+                    Divider()
+                    MapSelectionBar(node: selectedNode ?? focus, focus: focus)
                     if mode != .list {
                         Divider()
                         MapLegend(colorMode: colorMode)
@@ -89,9 +92,17 @@ struct VisualizationView: View {
                 }
             }
             .navigationTitle("Карта диска")
+            .onChange(of: focus.id) { _, _ in clearSelection() }
+            .onChange(of: mode) { _, _ in clearSelection() }
+            .onChange(of: model.treeVersion) { _, _ in clearSelection() }
         } else {
             EmptyScanView()
         }
+    }
+
+    private func clearSelection() {
+        selectedNode = nil
+        hovered = nil
     }
 
     @ViewBuilder private var mapContextMenu: some View {
@@ -107,6 +118,63 @@ struct VisualizationView: View {
                 }
             }
         }
+    }
+}
+
+private struct MapSelectionBar: View {
+    @Environment(AppModel.self) private var model
+    let node: FileNode
+    let focus: FileNode
+
+    var body: some View {
+        let verdict = model.safety.check(node.path)
+        let inTray = model.tray.contains { $0.path == node.path }
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Image(systemName: node.kind.symbol).foregroundStyle(node.kind.color)
+                    Text(node.displayName).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                    Text(ByteFormat.string(node.size))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+                Text(node.path)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .help(node.path)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button(node.isDirectory ? "Открыть папку" : "Открыть файл") {
+                if node.isDirectory, node !== focus {
+                    model.open(node)
+                } else {
+                    model.openItem(node.path)
+                }
+            }
+            .fixedSize()
+            Button {
+                model.reveal([node.path])
+            } label: {
+                Label("Показать в Finder", systemImage: "folder")
+            }
+            .labelStyle(.iconOnly)
+            .help("Показать в Finder")
+            Button {
+                model.addToTray(node)
+            } label: {
+                Label(inTray ? "В лотке" : "В лоток", systemImage: inTray ? "checkmark" : "tray.and.arrow.down")
+            }
+            .fixedSize()
+            .disabled(inTray || !verdict.isAllowed || node.identity == nil)
+            .help(verdict.reason ?? (node.identity == nil ? "Для выбора просканируйте папку снова." : "Добавить в лоток очистки"))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.bar)
     }
 }
 
@@ -338,6 +406,7 @@ struct SunburstView: View {
     let version: Int
     @Binding var hovered: HoverTarget?
     @Binding var hoverPoint: CGPoint
+    @Binding var selection: FileNode?
 
     static let rings = 6
 
@@ -366,7 +435,9 @@ struct SunburstView: View {
                         : mapColor(for: arc.node, branch: arc.branch, sub: arc.sub, depth: arc.depth, colorMode: colorMode, highlight: highlight)
                     ctx.fill(path, with: .color(fill))
                     ctx.stroke(path, with: .color(separator), lineWidth: 0.6)
-                    if let h = hovered, h.node === arc.node, h.otherCount == arc.otherCount {
+                    if !arc.isOther, selection === arc.node {
+                        ctx.stroke(path, with: .color(.accentColor), lineWidth: 3)
+                    } else if let h = hovered, h.node === arc.node, h.otherCount == arc.otherCount {
                         ctx.stroke(path, with: .color(.primary), lineWidth: 2)
                     }
                 }
@@ -407,16 +478,24 @@ struct SunburstView: View {
                     hovered = nil
                 }
             }
-            .gesture(SpatialTapGesture().onEnded { value in
-                let d = hypot(value.location.x - center.x, value.location.y - center.y)
-                if d < inner {
-                    model.goUp()
-                    hovered = nil
-                } else if let t = target(at: value.location, center: center, inner: inner, ring: ring, arcs: arcs),
-                          t.otherCount == 0, t.node.isDirectory {
-                    model.open(t.node)
-                    hovered = nil
+            .gesture(SpatialTapGesture(count: 2).exclusively(before: SpatialTapGesture()).onEnded { event in
+                switch event {
+                case .first(let value):
+                    if hypot(value.location.x - center.x, value.location.y - center.y) < inner {
+                        model.goUp()
+                    } else if let t = target(at: value.location, center: center, inner: inner, ring: ring, arcs: arcs),
+                              t.otherCount == 0 {
+                        if t.node.isDirectory { model.open(t.node) } else { model.openItem(t.node.path) }
+                    }
+                case .second(let value):
+                    if hypot(value.location.x - center.x, value.location.y - center.y) < inner {
+                        model.goUp()
+                    } else {
+                        let hit = target(at: value.location, center: center, inner: inner, ring: ring, arcs: arcs)
+                        selection = hit?.otherCount == 0 ? hit?.node : nil
+                    }
                 }
+                hovered = nil
             })
         }
         .accessibilityElement(children: .ignore)
@@ -445,6 +524,7 @@ struct TreemapView: View {
     let version: Int
     @Binding var hovered: HoverTarget?
     @Binding var hoverPoint: CGPoint
+    @Binding var selection: FileNode?
 
     var body: some View {
         GeometryReader { geo in
@@ -491,9 +571,17 @@ struct TreemapView: View {
                                      in: CGRect(x: r.minX + 5, y: r.minY + 18, width: r.width - 10, height: 14))
                         }
                     }
-                    if let h = hovered, h.node === tile.node {
-                        ctx.stroke(shape, with: .color(.accentColor), lineWidth: 2.5)
-                    }
+                }
+                if let selected = tiles.last(where: { $0.node === selection }) {
+                    let r = selected.rect.insetBy(dx: 1, dy: 1)
+                    ctx.stroke(Path(roundedRect: r, cornerRadius: selected.isContainer ? 6 : 4),
+                               with: .color(.accentColor), lineWidth: 3)
+                }
+                if let h = hovered, h.node !== selection,
+                   let tile = tiles.last(where: { $0.node === h.node }) {
+                    let r = tile.rect.insetBy(dx: 1, dy: 1)
+                    ctx.stroke(Path(roundedRect: r, cornerRadius: tile.isContainer ? 6 : 4),
+                               with: .color(.primary), lineWidth: 2)
                 }
             }
             .contentShape(Rectangle())
@@ -506,10 +594,15 @@ struct TreemapView: View {
                     hovered = nil
                 }
             }
-            .gesture(SpatialTapGesture().onEnded { value in
-                guard let tile = tiles.last(where: { $0.rect.contains(value.location) }) else { return }
-                let node = tile.node.isDirectory ? tile.node : (tile.node.parent ?? focus)
-                if node !== focus { model.open(node) }
+            .gesture(SpatialTapGesture(count: 2).exclusively(before: SpatialTapGesture()).onEnded { event in
+                switch event {
+                case .first(let value):
+                    if let node = tiles.last(where: { $0.rect.contains(value.location) })?.node {
+                        if node.isDirectory { model.open(node) } else { model.openItem(node.path) }
+                    }
+                case .second(let value):
+                    selection = tiles.last(where: { $0.rect.contains(value.location) })?.node
+                }
                 hovered = nil
             })
         }
@@ -523,12 +616,17 @@ struct TreemapView: View {
 struct NodeListView: View {
     @Environment(AppModel.self) private var model
     let focus: FileNode
+    @Binding var selection: FileNode?
 
     var body: some View {
         let items = Array(focus.children.prefix(1000))
-        // Полоски — относительно самого большого элемента, иначе при одной огромной папке все пустые.
-        let largest = Double(max(items.first?.size ?? 1, 1))
-        List(items, id: \.id) { node in
+        let total = Double(max(focus.size, 1))
+        let selectedID = Binding<ObjectIdentifier?>(
+            get: { selection?.id },
+            set: { id in selection = items.first { $0.id == id } }
+        )
+        return List(items, id: \.id, selection: selectedID) { node in
+            let share = Double(node.size) / total
             HStack(spacing: 12) {
                 Image(systemName: node.kind.symbol)
                     .foregroundStyle(node.kind.color)
@@ -537,8 +635,15 @@ struct NodeListView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                SizeBar(fraction: Double(node.size) / largest, color: node.kind.color)
-                    .frame(width: 140)
+                SizeBar(fraction: share, color: node.kind.color)
+                    .frame(width: 100)
+                    .accessibilityHidden(true)
+                Text(share.formatted(.percent.precision(.fractionLength(0...1))))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(width: 52, alignment: .trailing)
+                    .help("Доля объёма папки «\(focus.displayName)»")
+                    .accessibilityLabel("Доля текущей папки \(share.formatted(.percent.precision(.fractionLength(0...1))))")
                 Text(ByteFormat.string(node.size))
                     .monospacedDigit()
                     .frame(width: 80, alignment: .trailing)
@@ -548,14 +653,17 @@ struct NodeListView: View {
                     .opacity(node.isDirectory ? 1 : 0)
             }
             .contentShape(Rectangle())
-            .onTapGesture { model.open(node) }
+            .tag(node.id)
+            .onTapGesture(count: 2) {
+                if node.isDirectory { model.open(node) } else { model.openItem(node.path) }
+            }
             .contextMenu {
                 Button("Показать в Finder") { model.reveal([node.path]) }
                 Button("Открыть") { model.openItem(node.path) }
                 Button("Добавить в лоток очистки") { model.addToTray(node) }
             }
             .accessibilityElement(children: .combine)
-            .accessibilityHint(node.isDirectory ? "Открыть папку" : "")
+            .accessibilityHint(node.isDirectory ? "Двойной щелчок открывает папку" : "Двойной щелчок открывает файл")
         }
     }
 }

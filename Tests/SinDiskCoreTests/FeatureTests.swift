@@ -44,6 +44,9 @@ final class UninstallerTests: XCTestCase {
         XCTAssertFalse(names.contains("com.example.FooEditorPro"))
         XCTAssertFalse(names.contains("Foo"))
         XCTAssertTrue(files.allSatisfy { $0.size > 0 })
+        let preselected = Set(files.filter(\.selectedByDefault).map(\.name))
+        XCTAssertEqual(preselected, ["Foo Editor.app", "com.example.FooEditor",
+                                     "com.example.FooEditor.plist", "com.example.FooEditor.savedState"])
 
         // Все найденные пути разрешены к удалению, сами папки Library — нет.
         let guard_ = SafetyGuard(home: home, ownBundlePath: nil)
@@ -53,6 +56,15 @@ final class UninstallerTests: XCTestCase {
 }
 
 final class DevToolsTests: XCTestCase {
+    func testDockerCleanupOnlyAcceptsLocalUnixEndpoints() {
+        let local = "unix:///var/run/docker.sock"
+        XCTAssertEqual(DevToolsCleaner.localDockerEndpoint(local), local)
+        XCTAssertNil(DevToolsCleaner.localDockerEndpoint("ssh://host"))
+        XCTAssertNil(DevToolsCleaner.localDockerEndpoint("tcp://127.0.0.1:2376"))
+        XCTAssertNil(DevToolsCleaner.localDockerEndpoint("unix://host/socket"))
+        XCTAssertNil(DevToolsCleaner.localDockerEndpoint("unix:///var/run/docker.sock\n"))
+    }
+
     func testParseDocker() {
         let out = """
         {"Active":"2","Reclaimable":"1.2GB (60%)","Size":"2GB","TotalCount":"5","Type":"Images"}
@@ -239,6 +251,8 @@ final class TreeCacheTests: XCTestCase {
         let movie = try XCTUnwrap(copy.node(atPath: t.root + "/a/deep/two.mov"))
         XCTAssertEqual(movie.size, original.node(atPath: t.root + "/a/deep/two.mov")?.size)
         XCTAssertEqual(movie.modified, original.node(atPath: t.root + "/a/deep/two.mov")?.modified)
+        XCTAssertNotNil(movie.identity)
+        XCTAssertEqual(movie.identity, original.node(atPath: t.root + "/a/deep/two.mov")?.identity)
         XCTAssertTrue(movie.parent?.parent?.parent === copy)
         XCTAssertEqual(copy.child(named: "App.app")?.isPackage, original.child(named: "App.app")?.isPackage)
         XCTAssertEqual(copy.child(named: "link")?.isSymlink, true)

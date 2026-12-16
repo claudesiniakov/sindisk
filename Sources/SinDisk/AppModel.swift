@@ -7,6 +7,8 @@ struct TrayItem: Identifiable, Hashable {
     let path: String
     let size: Int64
     let isDirectory: Bool
+    let identity: FileIdentity
+    let contents: [String: FileIdentity]?
     var name: String { (path as NSString).lastPathComponent }
 }
 
@@ -96,11 +98,13 @@ final class AppModel {
     var volume: VolumeInfo? = VolumeInfo.current()
     var hasFullDiskAccess = false
     @ObservationIgnored private var scanner: DiskScanner?
+    @ObservationIgnored private let cacheQueue = DispatchQueue(label: "SinDisk.scanCache", qos: .utility)
 
     // Рекомендации
     var categories: [CategoryResult] = []
     var selected: Set<String> = []
     var analyzing = false
+    @ObservationIgnored private var analysisGeneration = 0
 
     // Карта
     var focus: FileNode?
@@ -221,6 +225,10 @@ final class AppModel {
 
     func startScan(path: String? = nil) {
         guard phase != .scanning else { return }
+        guard !cleaning else {
+            notice = "Дождитесь завершения операции с файлами перед сканированием."
+            return
+        }
         if let path { scanPath = path }
         let scanner = DiskScanner()
         if scanPath == "/" { scanner.excludedPaths = DiskScanner.rootExclusions }
@@ -247,6 +255,11 @@ final class AppModel {
                 self.phase = self.root == nil ? .idle : .ready
                 return
             }
+            self.searchTask?.cancel()
+            self.dupFinder?.cancel()
+            self.dupFinder = nil
+            self.dupRunning = false
+            self.dupProgress = DuplicateProgress()
             self.root = tree
             self.focus = tree
             self.kindTotals = stats.0
@@ -261,12 +274,12 @@ final class AppModel {
             self.dupMarked = []
             self.dupSearched = false
             self.searchResults = []
+            self.runSearch()
             self.clearHighlight()
             self.volume = VolumeInfo.current()
             self.runAnalysis()
             self.changes.record(tree)
-            let scannedAt = Date()
-            Task.detached(priority: .utility) { _ = try? TreeCache.save(tree, scannedAt: scannedAt) }
+            self.saveScanCache()
         }
     }
 
@@ -274,10 +287,24 @@ final class AppModel {
         scanner?.cancel()
     }
 
+    private func saveScanCache() {
+        let tree = treeIsStale ? nil : root
+        let date = lastScanDate
+        cacheQueue.async {
+            if let tree, let date {
+                _ = try? TreeCache.save(tree, scannedAt: date)
+            } else {
+                try? FileManager.default.removeItem(at: TreeCache.defaultURL)
+            }
+        }
+    }
+
     // MARK: - Анализ
 
     func runAnalysis() {
         analyzing = true
+        analysisGeneration += 1
+        let generation = analysisGeneration
         let tree = root
         let home = home
         let defaults = UserDefaults.standard
@@ -296,15 +323,17 @@ final class AppModel {
                     NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) != nil
                 }, runningBundleIDs: running).analyze(tree: tree)
             }.value
+            guard self.analysisGeneration == generation else { return }
             self.categories = result
             self.selected = Set(result.flatMap(\.items).filter(\.selectedByDefault).map(\.path))
             self.analyzing = false
         }
     }
 
-    /// Выбрать всё до указанного уровня риска включительно.
+    /// Массовый выбор для операций с переносом в Корзину.
     func selectAll(maxRisk: Risk) {
-        selected = Set(categories.filter { $0.category.risk <= maxRisk }.flatMap(\.items).map(\.path))
+        selected = Set(categories.filter { !$0.category.deletesPermanently && $0.category.risk <= maxRisk }.flatMap(\.items)
+            .filter(\.canConfirm).map(\.path))
     }
 
     /// Выбор по умолчанию: то, что SinDisk отмечает сам после анализа.
@@ -313,22 +342,44 @@ final class AppModel {
     }
 
     var selectedCandidates: [Candidate] {
-        categories.flatMap(\.items).filter { selected.contains($0.path) }
+        effectiveCandidates(categories.flatMap(\.items).filter { selected.contains($0.path) })
     }
 
-    var selectedTotal: Int64 { selectedCandidates.reduce(0) { $0 + $1.size } }
-
-    var safeTotal: Int64 {
-        categories.filter { $0.category.risk == .low }.reduce(0) { $0 + $1.total }
+    var foundTotal: Int64 {
+        effectiveCandidates(categories.flatMap(\.items)).reduce(0) { $0 + $1.size }
     }
 
-    func cleanSelectedRecommendations() {
-        let requests = selectedCandidates.map { c in
-            CleanRequest(
+    var recommendedTotal: Int64 {
+        effectiveCandidates(categories.flatMap(\.items).filter(\.selectedByDefault))
+            .reduce(0) { $0 + $1.size }
+    }
+
+    private func effectiveCandidates(_ items: [Candidate]) -> [Candidate] {
+        let directories = Set(items.filter(\.isDirectory).map(\.path))
+        var seen = Set<String>()
+        return items.filter { item in
+            var path = item.path as NSString
+            while path.length > 1 {
+                path = path.deletingLastPathComponent as NSString
+                if directories.contains(path as String) { return false }
+            }
+            return seen.insert(item.path).inserted
+        }
+    }
+
+    func cleanRecommendations(_ items: [Candidate]) {
+        let requests = items.compactMap { c -> CleanRequest? in
+            guard let identity = c.identity, !c.isDirectory || c.contents != nil else { return nil }
+            return CleanRequest(
                 path: c.path, size: c.size,
                 mode: c.category.deletesPermanently ? .permanent : .trash,
-                expectedModified: c.isDirectory ? nil : c.modified
+                expectedModified: c.isDirectory ? nil : c.modified, expectedIdentity: identity,
+                expectedContents: c.contents
             )
+        }
+        guard requests.count == items.count else {
+            notice = "Не удалось подтвердить все выбранные объекты. Просканируйте папку снова или снимите выбор с недоступных объектов."
+            return
         }
         performClean(requests, title: "Рекомендации: \(Plural.count(requests.count, "объект", "объекта", "объектов"))")
     }
@@ -344,19 +395,34 @@ final class AppModel {
         if let p = focus?.parent { focus = p }
     }
 
-    func addToTray(path: String, size: Int64, isDirectory: Bool) {
+    func addToTray(path: String, size: Int64, isDirectory: Bool, identity: FileIdentity?) {
         guard !tray.contains(where: { $0.path == path }) else { return }
-        tray.append(TrayItem(path: path, size: size, isDirectory: isDirectory))
+        guard let identity, FileIdentity.read(at: path) == identity else {
+            notice = "Не удалось подтвердить, что объект сохранился после сканирования. Просканируйте папку снова."
+            return
+        }
+        var contents: [String: FileIdentity]?
+        if isDirectory {
+            guard let node = root?.node(atPath: path), node.identity == identity,
+                  let snapshot = node.directorySnapshot() else {
+                notice = "Не удалось подтвердить содержимое папки. Просканируйте её снова."
+                return
+            }
+            contents = snapshot
+        }
+        tray.append(TrayItem(path: path, size: size, isDirectory: isDirectory, identity: identity, contents: contents))
     }
 
     func addToTray(_ node: FileNode) {
-        addToTray(path: node.path, size: node.size, isDirectory: node.isDirectory)
+        addToTray(path: node.path, size: node.size, isDirectory: node.isDirectory, identity: node.identity)
     }
 
     var trayTotal: Int64 { tray.reduce(0) { $0 + $1.size } }
 
     func cleanTray() {
-        let requests = tray.map { CleanRequest(path: $0.path, size: $0.size, mode: .trash) }
+        let requests = tray.map {
+            CleanRequest(path: $0.path, size: $0.size, expectedIdentity: $0.identity, expectedContents: $0.contents)
+        }
         performClean(requests, title: "Лоток очистки: \(Plural.count(requests.count, "объект", "объекта", "объектов"))")
     }
 
@@ -405,11 +471,13 @@ final class AppModel {
             let poll = Task { @MainActor in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(200))
+                    guard !Task.isCancelled, self.dupFinder === finder else { return }
                     self.dupProgress = finder.progress
                 }
             }
             let groups = await Task.detached(priority: .utility) { finder.find(in: root) }.value
             poll.cancel()
+            guard self.dupFinder === finder, self.root === root else { return }
             self.dupProgress = finder.progress
             self.dupRunning = false
             if finder.isCancelled { return }
@@ -491,14 +559,24 @@ final class AppModel {
         }
         let query = SearchQuery.parse(text, home: home)
         searchErrors = query.errors
+        searchResults = []
+        guard query.errors.isEmpty else {
+            searching = false
+            return
+        }
         searching = true
         searchTask = Task {
             try? await Task.sleep(for: .milliseconds(150))
             if Task.isCancelled { return }
-            let hits = await Task.detached(priority: .userInitiated) {
-                SearchEngine.search(root: root, query: query, limit: 5000)
-            }.value
-            if Task.isCancelled { return }
+            let worker = Task.detached(priority: .userInitiated) {
+                SearchEngine.search(root: root, query: query, limit: 5000, isCancelled: { Task.isCancelled })
+            }
+            let hits = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, self.root === root else { return }
             self.searchResults = hits
             self.searching = false
         }
@@ -522,8 +600,8 @@ final class AppModel {
 
     func performClean(_ requests: [CleanRequest], title: String, completion: ((CleanSession) -> Void)? = nil) {
         guard !requests.isEmpty else { return }
-        guard !cleaning else {
-            notice = "Сейчас идёт другая очистка. Дождитесь её завершения и повторите."
+        guard !cleaning, phase != .scanning else {
+            notice = "Дождитесь завершения сканирования или операции с файлами."
             return
         }
         cleaning = true
@@ -543,41 +621,75 @@ final class AppModel {
 
     private func applyRemovals(_ session: CleanSession) {
         let done = session.records.filter { $0.status == .done }
-        let removed = Set(done.filter { if case .cloneOf = $0.mode { return false } else { return true } }.map(\.originalPath))
-        let touched = Set(done.map(\.originalPath))
+        var removed = Set(done.filter { if case .cloneOf = $0.mode { return false } else { return true } }.map(\.originalPath))
+        removed.formUnion(session.records.flatMap { $0.removedDescendants ?? [] })
+        removed.formUnion(session.records.filter { $0.status == .failed && $0.canRestore }.map(\.originalPath))
+        let touched = removed.union(done.map(\.originalPath))
+        guard !touched.isEmpty else { return }
+        func wasRemoved(_ path: String) -> Bool {
+            var current = path
+            while !current.isEmpty {
+                if removed.contains(current) { return true }
+                let parent = (current as NSString).deletingLastPathComponent
+                if parent == current { break }
+                current = parent
+            }
+            return false
+        }
+        let restartSearch = searching
+        searchTask?.cancel()
+        dupFinder?.cancel()
+        let focusWasRemoved = focus.map { wasRemoved($0.path) } ?? false
         for p in removed {
             root?.node(atPath: p)?.detach()
         }
+        if let root, wasRemoved(root.path) { self.root = nil }
         for i in categories.indices {
-            categories[i].items.removeAll { removed.contains($0.path) }
+            categories[i].items.removeAll { wasRemoved($0.path) }
         }
         categories.removeAll { $0.items.isEmpty }
-        selected.subtract(removed)
-        tray.removeAll { touched.contains($0.path) }
+        selected = Set(selected.filter { !wasRemoved($0) })
+        tray.removeAll { touched.contains($0.path) || wasRemoved($0.path) }
         for i in dupGroups.indices {
-            dupGroups[i].files.removeAll { touched.contains($0.path) }
+            dupGroups[i].files.removeAll { touched.contains($0.path) || wasRemoved($0.path) }
         }
         dupGroups.removeAll { $0.files.count < 2 }
-        dupMarked.subtract(touched)
-        searchResults.removeAll { removed.contains($0.path) }
-        if let f = focus, f.parent == nil, f !== root { focus = root }
-        if let r = root {
-            kindTotals = TreeStats.kindTotals(r)
-            largestFiles = largestFiles.filter { !removed.contains($0.path) }
-        }
+        dupMarked = Set(dupGroups.flatMap(\.files).map(\.path)).intersection(dupMarked)
+        searchResults.removeAll { wasRemoved($0.path) }
+        if focusWasRemoved { focus = root }
+        if highlightPaths?.contains(where: wasRemoved) == true { clearHighlight() }
+        kindTotals = root.map { TreeStats.kindTotals($0) } ?? []
+        largestFiles = root.map { TreeStats.largestFiles($0, limit: 50) } ?? []
+        if root == nil { phase = .idle }
         treeVersion += 1
+        saveScanCache()
+        if restartSearch { runSearch() }
+        if analyzing { runAnalysis() }
     }
 
     func undo(_ session: CleanSession) {
+        guard !cleaning, phase != .scanning else {
+            notice = "Дождитесь завершения сканирования или операции с файлами."
+            return
+        }
+        guard let current = sessions.first(where: { $0.id == session.id }), current.canUndo else { return }
+        cleaning = true
         let engine = engine
         Task {
-            let updated = await Task.detached { engine.undo(session) }.value
+            let updated = await Task.detached { engine.undo(current) }.value
             if let i = self.sessions.firstIndex(where: { $0.id == updated.id }) {
                 self.sessions[i] = updated
             }
             if self.lastResult?.id == updated.id { self.lastResult = nil }
+            if let error = updated.journalError {
+                self.notice = error
+            } else if updated.canUndo {
+                self.notice = "Часть файлов не восстановлена. Причины указаны в «Истории», там же можно повторить восстановление."
+            }
             self.treeIsStale = true
+            self.saveScanCache()
             self.volume = VolumeInfo.current()
+            self.cleaning = false
         }
     }
 

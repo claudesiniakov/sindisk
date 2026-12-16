@@ -70,7 +70,8 @@ public final class DiskScanner: @unchecked Sendable {
             isDirectory: true,
             isPackage: values?.isPackage ?? false,
             modified: values?.contentModificationDate,
-            accessed: values?.contentAccessDate
+            accessed: values?.contentAccessDate,
+            identity: FileIdentity.read(at: url.path)
         )
         scanDirectory(root, url: url, depth: 0)
         return root
@@ -101,20 +102,22 @@ public final class DiskScanner: @unchecked Sendable {
             guard let v = try? entry.resourceValues(forKeys: Self.keySet) else { continue }
             let isLink = v.isSymbolicLink ?? false
             let isDir = (v.isDirectory ?? false) && !isLink
+            let identity = FileIdentity.read(at: entry.path)
             if isDir {
                 let child = FileNode(
                     name: entry.lastPathComponent,
                     isDirectory: true,
                     isPackage: v.isPackage ?? false,
                     modified: v.contentModificationDate,
-                    accessed: v.contentAccessDate
+                    accessed: v.contentAccessDate,
+                    identity: identity
                 )
                 node.addChild(child)
                 subdirs.append((child, entry))
             } else {
                 var allocated = Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
                 let logical = Int64(v.totalFileSize ?? v.fileSize ?? 0)
-                if !isLink, (v.linkCount ?? 1) > 1, isRepeatedHardLink(entry.path) {
+                if !isLink, (v.linkCount ?? 1) > 1, let identity, isRepeatedHardLink(identity) {
                     allocated = 0
                 }
                 let child = FileNode(
@@ -124,7 +127,8 @@ public final class DiskScanner: @unchecked Sendable {
                     size: allocated,
                     logicalSize: logical,
                     modified: v.contentModificationDate,
-                    accessed: v.contentAccessDate
+                    accessed: v.contentAccessDate,
+                    identity: identity
                 )
                 node.addChild(child)
                 bytes += allocated
@@ -153,10 +157,8 @@ public final class DiskScanner: @unchecked Sendable {
     }
 
     /// Жёсткие ссылки на один и тот же inode учитываются в размере один раз.
-    private func isRepeatedHardLink(_ path: String) -> Bool {
-        var st = stat()
-        guard lstat(path, &st) == 0 else { return false }
-        let key = InodeKey(dev: st.st_dev, ino: UInt64(st.st_ino))
+    private func isRepeatedHardLink(_ identity: FileIdentity) -> Bool {
+        let key = InodeKey(dev: identity.device, ino: identity.inode)
         lock.lock()
         defer { lock.unlock() }
         return !seenHardLinks.insert(key).inserted

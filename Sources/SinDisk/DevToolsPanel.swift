@@ -4,8 +4,14 @@ import SinDiskCore
 /// Docker, симуляторы и Homebrew — очистка их собственными командами.
 struct DevToolsPanel: View {
     @Environment(AppModel.self) private var model
-    @State private var confirm: DevTool?
+    @State private var confirm: Confirmation?
     @State private var aggressiveDocker = false
+
+    private struct Confirmation {
+        let tool: DevTool
+        let aggressive: Bool
+        let endpoint: String?
+    }
 
     var body: some View {
         let dev = model.devTools
@@ -47,14 +53,15 @@ struct DevToolsPanel: View {
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.12)))
         .onAppear { if dev.statuses.isEmpty { dev.refresh() } }
-        .confirmationDialog(confirm.map { "Очистить: \($0.title)?" } ?? "",
+        .confirmationDialog(confirm.map { "Очистить \($0.tool.title)?" } ?? "",
                             isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }),
-                            presenting: confirm) { tool in
-            Button("Выполнить \(tool.command(aggressive: tool == .docker && aggressiveDocker))", role: .destructive) {
-                dev.clean(tool, aggressive: tool == .docker && aggressiveDocker)
+                            presenting: confirm) { target in
+            Button("Выполнить \(target.tool.command(aggressive: target.aggressive))", role: .destructive) {
+                dev.clean(target.tool, aggressive: target.aggressive, dockerEndpoint: target.endpoint)
             }
-        } message: { tool in
-            Text(tool.detail + "\nОтменить эту очистку нельзя.")
+        } message: { target in
+            let address = target.endpoint.map { "Docker Engine \($0)\n\n" } ?? ""
+            Text(address + target.tool.detail + "\nОтменить эту очистку нельзя.")
         }
         .alert("Готово", isPresented: Binding(get: { dev.message != nil }, set: { if !$0 { dev.message = nil } })) {
             Button("OK", role: .cancel) {}
@@ -90,7 +97,10 @@ struct DevToolsPanel: View {
             if dev.running == tool {
                 ProgressView().controlSize(.small)
             } else {
-                Button("Очистить…") { confirm = tool }
+                Button("Очистить…") {
+                    confirm = Confirmation(tool: tool, aggressive: tool == .docker && aggressiveDocker,
+                                           endpoint: status?.dockerEndpoint)
+                }
                     .disabled(status?.ready != true || dev.running != nil)
             }
         }

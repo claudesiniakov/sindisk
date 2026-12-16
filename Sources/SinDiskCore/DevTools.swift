@@ -134,6 +134,7 @@ public struct DevToolStatus: Sendable, Identifiable {
     /// Оценка освобождаемого места.
     public let reclaimable: Int64?
     public let note: String
+    public internal(set) var dockerEndpoint: String? = nil
 }
 
 /// Очистка Docker, симуляторов и Homebrew их собственными командами.
@@ -152,6 +153,33 @@ public struct DevToolsCleaner: Sendable {
     static let brewPaths = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
     static let brewEnv = ["HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1",
                           "HOMEBREW_NO_ENV_HINTS": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1"]
+    static let dockerHostEnv = ["DOCKER_CONTEXT": "", "DOCKER_HOST": "", "DOCKER_TLS": "",
+                                "DOCKER_TLS_VERIFY": "", "DOCKER_CERT_PATH": ""]
+
+    static func localDockerEndpoint(_ value: String) -> String? {
+        guard value.hasPrefix("unix:///"), value.count > "unix:///".count,
+              !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        return value
+    }
+
+    private static func activeDockerEndpoint(_ docker: String) -> String? {
+        let env = ProcessInfo.processInfo.environment
+        let context: String
+        if let configured = env["DOCKER_CONTEXT"], !configured.isEmpty {
+            context = configured
+        } else if let host = env["DOCKER_HOST"], !host.isEmpty {
+            return localDockerEndpoint(host)
+        } else {
+            let shown = Shell.run(docker, ["context", "show"], timeout: 10)
+            guard shown.ok else { return nil }
+            context = shown.stdout.trimmingCharacters(in: .newlines)
+        }
+        guard !context.isEmpty else { return nil }
+        let inspected = Shell.run(docker, ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}", "--", context],
+                                  timeout: 10)
+        guard inspected.ok else { return nil }
+        return localDockerEndpoint(inspected.stdout.trimmingCharacters(in: .newlines))
+    }
 
     public func status(_ tool: DevTool) -> DevToolStatus {
         switch tool {
@@ -159,12 +187,18 @@ public struct DevToolsCleaner: Sendable {
             guard let docker = Shell.find(Self.dockerPaths) else {
                 return DevToolStatus(tool: tool, ready: false, reclaimable: nil, note: "Docker не установлен")
             }
-            let r = Shell.run(docker, ["system", "df", "--format", "{{json .}}"], timeout: 20)
+            guard let endpoint = Self.activeDockerEndpoint(docker) else {
+                return DevToolStatus(tool: tool, ready: false, reclaimable: nil,
+                                     note: "Для очистки выберите локальный Docker с Unix-сокетом")
+            }
+            let r = Shell.run(docker, ["--host", endpoint, "system", "df", "--format", "{{json .}}"],
+                              env: Self.dockerHostEnv, timeout: 20)
             guard r.ok else {
                 return DevToolStatus(tool: tool, ready: false, reclaimable: nil, note: "Docker не запущен — откройте Docker Desktop")
             }
             let size = Self.parseDockerReclaimable(r.stdout)
-            return DevToolStatus(tool: tool, ready: true, reclaimable: size, note: "Можно освободить до")
+            return DevToolStatus(tool: tool, ready: true, reclaimable: size, note: "Можно освободить до",
+                                 dockerEndpoint: endpoint)
 
         case .simulators:
             guard FileManager.default.fileExists(atPath: "/usr/bin/xcrun") else {
@@ -194,11 +228,16 @@ public struct DevToolsCleaner: Sendable {
         }
     }
 
-    public func clean(_ tool: DevTool, aggressive: Bool = false) -> ShellResult {
+    public func clean(_ tool: DevTool, aggressive: Bool = false, dockerEndpoint: String? = nil) -> ShellResult {
         switch tool {
         case .docker:
             guard let docker = Shell.find(Self.dockerPaths) else { return Self.missing("docker") }
-            return Shell.run(docker, aggressive ? ["system", "prune", "-a", "-f"] : ["system", "prune", "-f"], timeout: 900)
+            guard let endpoint = dockerEndpoint, Self.localDockerEndpoint(endpoint) != nil,
+                  Self.activeDockerEndpoint(docker) == endpoint else {
+                return ShellResult(status: -1, stdout: "", stderr: "Адрес Docker изменился или недоступен. Обновите оценку и подтвердите очистку снова.", timedOut: false)
+            }
+            let args = ["--host", endpoint, "system", "prune", "-f"] + (aggressive ? ["-a"] : [])
+            return Shell.run(docker, args, env: Self.dockerHostEnv, timeout: 900)
         case .simulators:
             return Shell.run("/usr/bin/xcrun", ["simctl", "delete", "unavailable"], timeout: 600)
         case .homebrew:

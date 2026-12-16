@@ -192,17 +192,22 @@ struct CleanResultView: View {
                     .font(.largeTitle)
                     .foregroundStyle(session.problems.isEmpty ? .green : .orange)
                 VStack(alignment: .leading) {
-                    Text("Освобождено \(ByteFormat.string(session.freed))")
+                    Text(session.freed > 0 ? "Удалено окончательно ≈ \(ByteFormat.string(session.freed))" : "Результат очистки")
                         .font(.title2.bold())
                     Text("\(Plural.count(session.doneCount, "объект", "объекта", "объектов")) · \(session.title)")
                         .foregroundStyle(.secondary)
                 }
             }
-            if session.records.contains(where: { $0.status == .done && $0.trashedPath != nil }) {
-                Text("Файлы перемещены в Корзину. Место на диске освободится после её очистки; до этого всё можно вернуть.")
+            if session.canUndo {
+                Text("Оригиналы хранятся в Корзине. Чтобы вернуть файл, освободите его исходный путь, если он занят.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if let error = session.journalError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
             }
             if !session.problems.isEmpty {
                 Text("Не удалено: \(session.problems.count)")

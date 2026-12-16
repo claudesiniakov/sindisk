@@ -60,25 +60,70 @@ public struct SafetyGuard: Sendable {
 
     public func check(_ rawPath: String) -> Verdict {
         guard rawPath.hasPrefix("/") else { return .protected("Некорректный путь") }
-        let path = Self.normalize(rawPath)
+        return checker()(Self.normalize(rawPath))
+    }
 
-        if exactProtected.contains(path) {
-            return .protected("Корневая папка «\((path as NSString).lastPathComponent)» не удаляется целиком")
+    func checkTree(_ rawPath: String, isDirectory: Bool, expectedContents: [String: FileIdentity]? = nil) -> Verdict {
+        guard rawPath.hasPrefix("/") else { return .protected("Некорректный путь") }
+        let path = Self.normalize(rawPath)
+        let check = checker()
+        let verdict = check(path)
+        guard verdict.isAllowed, isDirectory else { return verdict }
+
+        var unreadable = false
+        let root = URL(fileURLWithPath: path, isDirectory: true)
+        let entries = FileManager.default.enumerator(at: root, includingPropertiesForKeys: []) { _, _ in
+            unreadable = true
+            return false
         }
-        for p in Self.systemPrefixes where Self.isInside(path, p) {
-            if Self.systemExceptions.contains(where: { Self.isInside(path, $0) }) { break }
-            return .protected("Системная область \(p)")
+        guard let entries else { return .protected("Не удалось проверить содержимое папки") }
+        let changed = Verdict.protected("Содержимое папки изменилось после анализа")
+        let prefix = path.hasSuffix("/") ? path : path + "/"
+        var count = 0
+        // Перечислитель FileManager не заходит в символические ссылки.
+        for case let entry as URL in entries {
+            let child = check(entry.path)
+            if let reason = child.reason {
+                return .protected("Папка содержит «\(entry.lastPathComponent)»: \(reason)")
+            }
+            if let expectedContents {
+                guard entry.path.hasPrefix(prefix),
+                      let expected = expectedContents[String(entry.path.dropFirst(prefix.count))],
+                      FileIdentity.read(at: entry.path) == expected else { return changed }
+                count += 1
+            }
         }
-        for p in personalSubtrees where Self.isInside(path, p) {
-            return .protected("Защищённые личные данные")
-        }
-        if path.split(separator: "/").contains(where: { $0.hasSuffix(".photoslibrary") }) {
-            return .protected("Медиатека «Фото» — удаление только через приложение «Фото»")
-        }
-        if let own = ownBundlePath, Self.isInside(path, Self.normalize(own)) {
-            return .protected("Файлы самого SinDisk")
-        }
+        if unreadable { return .protected("Не удалось проверить содержимое папки") }
+        if let expectedContents, count != expectedContents.count { return changed }
         return .allowed
+    }
+
+    private func checker() -> (String) -> Verdict {
+        func fold(_ path: String) -> String { path.precomposedStringWithCanonicalMapping.lowercased() }
+        let roots = Set(exactProtected.map(fold))
+        let system = Self.systemPrefixes.map { ($0, fold($0)) }
+        let personal = personalSubtrees.map(fold)
+        let own = ownBundlePath.map { fold(Self.normalize($0)) }
+        return { normalized in
+            let path = fold(normalized)
+            if roots.contains(path) {
+                return .protected("Корневая папка «\((normalized as NSString).lastPathComponent)» не удаляется целиком")
+            }
+            for (prefix, folded) in system where Self.isInside(path, folded) {
+                if Self.systemExceptions.contains(where: { Self.isInside(path, $0) }) { break }
+                return .protected("Системная область \(prefix)")
+            }
+            if personal.contains(where: { Self.isInside(path, $0) }) {
+                return .protected("Защищённые личные данные")
+            }
+            if path.split(separator: "/").contains(where: { $0.hasSuffix(".photoslibrary") }) {
+                return .protected("Медиатека «Фото» — удаление только через приложение «Фото»")
+            }
+            if let own, Self.isInside(path, own) {
+                return .protected("Файлы самого SinDisk")
+            }
+            return .allowed
+        }
     }
 
     public static func isInside(_ path: String, _ prefix: String) -> Bool {

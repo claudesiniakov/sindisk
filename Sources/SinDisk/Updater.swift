@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Security
 import SinDiskCore
 
 /// Проверка, загрузка и установка обновлений из GitHub Releases.
@@ -60,6 +61,33 @@ final class Updater {
         return original as URL
     }()
 
+    nonisolated private static let publisherRequirement: String? = {
+        var code: SecStaticCode?
+        let flags = SecCSFlags(rawValue: 0)
+        guard SecStaticCodeCreateWithPath(Bundle.main.bundleURL as CFURL, flags, &code) == errSecSuccess,
+              let code else { return nil }
+        var info: CFDictionary?
+        let signingInfo = SecCSFlags(rawValue: kSecCSSigningInformation)
+        guard SecCodeCopySigningInformation(code, signingInfo, &info) == errSecSuccess,
+              let info = info as? [String: Any],
+              let team = info[kSecCodeInfoTeamIdentifier as String] as? String,
+              team.range(of: #"\A[A-Z0-9]{10}\z"#, options: .regularExpression) != nil else { return nil }
+        let requirement = """
+        anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists
+        and certificate leaf[field.1.2.840.113635.100.6.1.13] exists
+        and certificate leaf[subject.OU] = "\(team)"
+        """
+        return hasPublisher(code, requirement: requirement) ? requirement : nil
+    }()
+
+    nonisolated private static func hasPublisher(_ code: SecStaticCode, requirement: String) -> Bool {
+        let flags = SecCSFlags(rawValue: 0)
+        var compiled: SecRequirement?
+        guard SecRequirementCreateWithString(requirement as CFString, flags, &compiled) == errSecSuccess,
+              let compiled else { return false }
+        return SecStaticCodeCheckValidity(code, flags, compiled) == errSecSuccess
+    }
+
     /// Почему установка на месте невозможна; nil — можно устанавливать.
     var installBlocker: String? {
         let bundle = Self.installURL
@@ -72,6 +100,9 @@ final class Updater {
         let folder = bundle.deletingLastPathComponent().path
         if !FileManager.default.isWritableFile(atPath: folder) {
             return "Нет права записи в папку \(folder)"
+        }
+        if Self.publisherRequirement == nil {
+            return "Для установки внутри приложения нужна подпись Developer ID"
         }
         return nil
     }
@@ -284,7 +315,12 @@ final class Updater {
             throw CleanError("Версия в архиве (\(version?.description ?? "?")) не совпадает с релизом \(expected)")
         }
         try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", newApp.path])
-        _ = try? run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", newApp.path])
+        var code: SecStaticCode?
+        guard let requirement = publisherRequirement,
+              SecStaticCodeCreateWithPath(newApp as CFURL, SecCSFlags(rawValue: 0), &code) == errSecSuccess,
+              let code, hasPublisher(code, requirement: requirement) else {
+            throw CleanError("Подпись обновления не соответствует Developer ID установленного приложения")
+        }
     }
 
     /// Запуск внешней утилиты с тайм-аутом; ожидание через terminationHandler, без run loop.
@@ -331,7 +367,6 @@ final class Updater {
         if mv "$OLD" "$BACKUP"; then
           if mv "$NEW" "$OLD" || ditto "$NEW" "$OLD"; then
             rm -rf "$BACKUP"
-            xattr -dr com.apple.quarantine "$OLD" 2>/dev/null
             echo "$(date '+%F %T') скрипт: новая версия установлена"
           else
             echo "$(date '+%F %T') скрипт: замена не удалась, возвращаю прежнюю версию"

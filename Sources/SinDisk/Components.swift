@@ -53,10 +53,11 @@ func ageColor(_ date: Date?, now: Date = Date()) -> Color {
 }
 
 struct RiskBadge: View {
-    let risk: Risk
+    let category: CleanupCategory
 
     var body: some View {
-        Text(risk.title)
+        let risk = category.risk
+        Text(category.deletesPermanently ? "Без отмены" : risk.title)
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 6)
             .padding(.vertical, 2)

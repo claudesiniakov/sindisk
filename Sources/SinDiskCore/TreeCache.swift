@@ -12,6 +12,7 @@ public enum TreeCache {
         static let unreadable: UInt8 = 8
         static let hasModified: UInt8 = 16
         static let hasAccessed: UInt8 = 32
+        static let hasIdentity: UInt8 = 64
     }
 
     // MARK: - Запись
@@ -37,12 +38,21 @@ public enum TreeCache {
         if node.unreadable { flags |= Flag.unreadable }
         if node.modified != nil { flags |= Flag.hasModified }
         if node.accessed != nil { flags |= Flag.hasAccessed }
+        if node.identity != nil { flags |= Flag.hasIdentity }
         out.append(flags)
         let name = Array(node.name.utf8.prefix(Int(UInt16.max)))
         put(UInt16(name.count), &out)
         out.append(contentsOf: name)
         if let m = node.modified { put(m.timeIntervalSinceReferenceDate.bitPattern, &out) }
         if let a = node.accessed { put(a.timeIntervalSinceReferenceDate.bitPattern, &out) }
+        if let identity = node.identity {
+            put(identity.device, &out)
+            put(identity.inode, &out)
+            put(identity.birthSeconds, &out)
+            put(identity.birthNanoseconds, &out)
+            put(identity.changeSeconds, &out)
+            put(identity.changeNanoseconds, &out)
+        }
         if node.isDirectory {
             put(UInt32(node.children.count), &out)
             for c in node.children { write(c, &out) }
@@ -80,6 +90,15 @@ public enum TreeCache {
         mutating func date() -> Date? {
             take(UInt64.self).map { Date(timeIntervalSinceReferenceDate: Double(bitPattern: $0)) }
         }
+
+        mutating func identity() -> FileIdentity? {
+            guard let device = take(Int32.self), let inode = take(UInt64.self),
+                  let birthSeconds = take(Int64.self), let birthNanoseconds = take(Int64.self),
+                  let changeSeconds = take(Int64.self), let changeNanoseconds = take(Int64.self) else { return nil }
+            return FileIdentity(device: device, inode: inode, birthSeconds: birthSeconds,
+                                birthNanoseconds: birthNanoseconds, changeSeconds: changeSeconds,
+                                changeNanoseconds: changeNanoseconds)
+        }
     }
 
     public static func decode(_ data: Data) -> (root: FileNode, scannedAt: Date)? {
@@ -102,10 +121,15 @@ public enum TreeCache {
             guard let d = r.date() else { return nil }
             accessed = d
         }
+        var identity: FileIdentity?
+        if flags & Flag.hasIdentity != 0 {
+            guard let value = r.identity() else { return nil }
+            identity = value
+        }
         if flags & Flag.directory != 0 {
             guard let count = r.take(UInt32.self) else { return nil }
             let node = FileNode(name: name, isDirectory: true, isPackage: flags & Flag.package != 0,
-                                modified: modified, accessed: accessed)
+                                modified: modified, accessed: accessed, identity: identity)
             node.unreadable = flags & Flag.unreadable != 0
             node.children.reserveCapacity(Int(min(count, 100_000)))
             for _ in 0..<count {
@@ -117,7 +141,7 @@ public enum TreeCache {
         }
         guard let size = r.take(Int64.self), let logical = r.take(Int64.self) else { return nil }
         return FileNode(name: name, isDirectory: false, isSymlink: flags & Flag.symlink != 0,
-                        size: size, logicalSize: logical, modified: modified, accessed: accessed)
+                        size: size, logicalSize: logical, modified: modified, accessed: accessed, identity: identity)
     }
 
     // MARK: - Файл

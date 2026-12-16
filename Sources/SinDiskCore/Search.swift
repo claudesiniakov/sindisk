@@ -27,7 +27,7 @@ public struct SearchQuery: Equatable, Sendable {
     public var isEmpty: Bool {
         !hasNameCriteria && minSize == nil && maxSize == nil && extensions.isEmpty && kinds.isEmpty
             && modifiedAfter == nil && modifiedBefore == nil && openedAfter == nil && openedBefore == nil
-            && inPaths.isEmpty && onlyFiles == nil
+            && inPaths.isEmpty && notInPaths.isEmpty && onlyFiles == nil
     }
 
     public static func parse(_ input: String, now: Date = Date(), home: String = NSHomeDirectory()) -> SearchQuery {
@@ -40,7 +40,12 @@ public struct SearchQuery: Equatable, Sendable {
                 if q.apply(key: key, value: value, now: now, home: home) { continue }
             }
             if token.count > 2, token.hasPrefix("/"), token.hasSuffix("/") {
-                q.regexes.append(String(token.dropFirst().dropLast()))
+                let pattern = String(token.dropFirst().dropLast())
+                if (try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])) != nil {
+                    q.regexes.append(pattern)
+                } else {
+                    q.errors.append("Некорректное регулярное выражение «\(token)»")
+                }
             } else if token.contains("*") || token.contains("?") {
                 q.globs.append(token)
             } else {
@@ -192,6 +197,7 @@ public struct SearchHit: Identifiable, Hashable, Sendable {
     public let modified: Date?
     public let isDirectory: Bool
     public let kind: FileKind
+    public let identity: FileIdentity?
 
     public var directory: String { (path as NSString).deletingLastPathComponent }
 }
@@ -218,6 +224,7 @@ public struct SearchMatcher {
 
     public func matches(_ node: FileNode) -> Bool {
         let q = query
+        guard q.errors.isEmpty, compiled.count == q.globs.count + q.regexes.count else { return false }
         if node.isDirectory {
             if q.onlyFiles == true { return false }
             if q.onlyFiles == nil, !q.hasNameCriteria, q.kinds.isDisjoint(with: [.folder, .app]) { return false }
@@ -258,7 +265,7 @@ public enum SearchEngine {
         limit: Int = 5000,
         isCancelled: () -> Bool = { false }
     ) -> [SearchHit] {
-        guard !query.isEmpty else { return [] }
+        guard !query.isEmpty, query.errors.isEmpty else { return [] }
         return TreeAccess.read { searchUnlocked(root: root, query: query, limit: limit, isCancelled: isCancelled) }
     }
 
@@ -286,7 +293,7 @@ public enum SearchEngine {
         found.sort { $0.0.size > $1.0.size }
         return found.prefix(limit).map { node, path in
             SearchHit(path: path, name: node.name, size: node.size, modified: node.modified,
-                      isDirectory: node.isDirectory, kind: node.kind)
+                      isDirectory: node.isDirectory, kind: node.kind, identity: node.identity)
         }
     }
 }

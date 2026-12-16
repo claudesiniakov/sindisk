@@ -43,6 +43,7 @@ struct AppsView: View {
             Group {
                 if let app = apps.selected {
                     AppDetail(app: app)
+                        .id(app.id)
                 } else {
                     ContentUnavailableView("Выберите приложение", systemImage: "square.grid.3x3.square",
                                            description: Text("SinDisk покажет, сколько места оно занимает вместе с кэшами, настройками и данными, и удалит всё разом."))
@@ -93,9 +94,19 @@ private struct AppDetail: View {
     @Environment(AppModel.self) private var model
     let app: InstalledApp
     @State private var confirm = false
+    @State private var pending: PendingDeletion?
+    @State private var running: Bool?
+
+    private struct PendingDeletion {
+        let app: InstalledApp
+        let files: [AppFile]
+        var size: Int64 { files.reduce(0) { $0 + $1.size } }
+    }
 
     var body: some View {
         let apps = model.apps
+        let isRunning = running ?? (apps.runningApp(app) != nil)
+        let removalBlocked = isRunning && apps.checked.contains(app.path)
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -119,18 +130,14 @@ private struct AppDetail: View {
                         Spacer()
                     }
 
-                    // Раз в секунду перепроверяем, запущено ли приложение (после «Завершить» плашка исчезнет).
-                    TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    if apps.runningApp(app) != nil {
+                    if isRunning {
                         HStack {
                             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                            Text("Приложение запущено. Закройте его перед удалением.")
+                            Text(removalBlocked ? "Приложение запущено. Завершите его перед удалением." : "Приложение запущено.")
                             Spacer()
-                            Button("Завершить") { apps.quit(app) }
                         }
                         .padding(10)
                         .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
-                    }
                     }
 
                     HStack(spacing: 24) {
@@ -160,25 +167,41 @@ private struct AppDetail: View {
             Divider()
             HStack {
                 VStack(alignment: .leading) {
-                    Text("Будет удалено: \(ByteFormat.string(apps.checkedTotal))").font(.headline).monospacedDigit()
-                    Text("Всё переместится в Корзину — можно вернуть в «Истории».")
+                    Text("В Корзину · \(ByteFormat.string(apps.checkedTotal))").font(.headline).monospacedDigit()
+                    Text("Файлы можно вернуть через «Историю».")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(apps.checked.contains(app.path) ? "Удалить приложение" : "Удалить выбранное") { confirm = true }
+                if removalBlocked {
+                    Button("Завершить приложение") { apps.quit(app) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                } else {
+                    Button("Переместить выбранное в Корзину") {
+                        let files = apps.files.filter { apps.checked.contains($0.path) }
+                        pending = PendingDeletion(app: app, files: files)
+                        confirm = !files.isEmpty
+                    }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-                    .disabled(apps.checked.isEmpty || apps.filesLoading || model.cleaning)
+                    .disabled(apps.checked.isEmpty || apps.filesLoading || model.cleaning || model.phase == .scanning)
+                }
             }
             .padding(16)
             .background(.bar)
         }
-        .confirmationDialog("Удалить «\(app.name)» и связанные файлы (\(ByteFormat.string(apps.checkedTotal)))?",
-                            isPresented: $confirm) {
-            Button("Переместить в Корзину", role: .destructive) { apps.uninstall(app) }
-        } message: {
-            Text(apps.runningApp(app) != nil
-                 ? "Приложение сейчас запущено — сначала завершите его."
+        .task(id: app.id) {
+            while !Task.isCancelled {
+                running = apps.runningApp(app) != nil
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        .confirmationDialog("Переместить в Корзину выбранные файлы (\(ByteFormat.string(pending?.size ?? 0)))?",
+                            isPresented: $confirm, presenting: pending) { deletion in
+            Button("Переместить в Корзину", role: .destructive) { apps.uninstall(deletion.app, files: deletion.files) }
+        } message: { deletion in
+            Text(deletion.files.contains(where: { $0.path == deletion.app.path }) && apps.runningApp(deletion.app) != nil
+                 ? "Сначала завершите приложение."
                  : "Отменить можно в разделе «История», пока Корзина не очищена.")
         }
     }
@@ -207,6 +230,8 @@ private struct AppFileRow: View {
             ))
             .labelsHidden()
             .toggleStyle(.checkbox)
+            .disabled(!file.canConfirm)
+            .help(file.canConfirm ? "Выбрать объект" : "Не удалось подтвердить объект. Обновите список файлов.")
             VStack(alignment: .leading, spacing: 1) {
                 Text(file.kind.title).font(.callout.weight(.medium))
                 Text(model.displayPath(file.path))

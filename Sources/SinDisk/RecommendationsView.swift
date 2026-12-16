@@ -4,6 +4,7 @@ import SinDiskCore
 struct RecommendationsView: View {
     @Environment(AppModel.self) private var model
     @State private var confirm = false
+    @State private var pending: [Candidate] = []
     @State private var expanded: Set<CleanupCategory> = []
 
     var body: some View {
@@ -34,25 +35,26 @@ struct RecommendationsView: View {
             }
         }
         .navigationTitle("Рекомендации")
-        .confirmationDialog(confirmTitle, isPresented: $confirm) {
-            Button("Очистить", role: .destructive) { model.cleanSelectedRecommendations() }
-        } message: {
-            Text(confirmMessage)
+        .confirmationDialog(confirmTitle, isPresented: $confirm, presenting: pending) { items in
+            Button(CleanupSelection(items).action, role: .destructive) { model.cleanRecommendations(items) }
+        } message: { items in
+            Text(confirmMessage(items))
         }
     }
 
     /// Итог найденного и массовый выбор.
     private var selectionBar: some View {
-        let total = model.categories.reduce(Int64(0)) { $0 + $1.total }
-        let allExpanded = expanded.count == model.categories.count
+        let allExpanded = model.categories.allSatisfy { expanded.contains($0.category) }
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Найдено \(ByteFormat.string(total)) в \(Plural.count(model.categories.count, "категории", "категориях", "категориях"))")
+                Text("Найдено \(ByteFormat.string(model.foundTotal)) в \(Plural.count(model.categories.count, "категории", "категориях", "категориях"))")
                     .font(.headline)
                     .monospacedDigit()
-                Text("Безопасно (низкий риск): \(ByteFormat.string(model.safeTotal))")
-                    .font(.caption)
-                    .foregroundStyle(.green)
+                if model.recommendedTotal > 0 {
+                    Text("Рекомендовано в Корзину · \(ByteFormat.string(model.recommendedTotal))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer()
             Button(allExpanded ? "Свернуть все" : "Развернуть все") {
@@ -65,15 +67,13 @@ struct RecommendationsView: View {
                 Button("Только низкий риск") { model.selectAll(maxRisk: .low) }
                 Button("Всё, кроме высокого риска") { model.selectAll(maxRisk: .medium) }
                     .keyboardShortcut("a")
-                Button("Всё, включая высокий риск") { model.selectAll(maxRisk: .high) }
-                Divider()
-                Button("Снять выбор") { model.selected.removeAll() }
-                    .keyboardShortcut("a", modifiers: [.command, .shift])
+                Button("Все с переносом в Корзину") { model.selectAll(maxRisk: .high) }
             } label: {
                 Label("Выбрать", systemImage: "checklist")
             }
             .fixedSize()
             Button("Снять выбор") { model.selected.removeAll() }
+                .keyboardShortcut("a", modifiers: [.command, .shift])
                 .disabled(model.selected.isEmpty)
         }
         .padding(.horizontal, 20)
@@ -83,21 +83,35 @@ struct RecommendationsView: View {
     }
 
     private var bottomBar: some View {
-        HStack {
-            VStack(alignment: .leading) {
-                Text(model.selected.isEmpty ? "Ничего не выбрано" : "Выбрано: \(ByteFormat.string(model.selectedTotal))")
+        let items = model.selectedCandidates
+        let summary = CleanupSelection(items)
+        return HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(items.isEmpty ? "Ничего не выбрано" : "Выбрано \(Plural.count(items.count, "объект", "объекта", "объектов"))")
                     .font(.headline)
                     .monospacedDigit()
-                Text(model.selected.isEmpty ? "Отметьте категории или воспользуйтесь меню «Выбрать»" : "\(Plural.count(model.selectedCandidates.count, "объект", "объекта", "объектов"))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if let line = summary.trashLine {
+                    Label(line, systemImage: "trash")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let line = summary.permanentLine {
+                    Label(line, systemImage: "exclamationmark.triangle")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.red)
+                }
             }
+            .help("Вложенные выбранные объекты учтены в объёме родительской папки.")
             Spacer()
             if model.cleaning { ProgressView().controlSize(.small) }
-            Button("Очистить выбранное") { confirm = true }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(model.selected.isEmpty || model.cleaning)
+            Button(items.isEmpty ? "Очистить выбранное" : summary.action + "…") {
+                pending = items
+                confirm = !pending.isEmpty
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(summary.permanentCount > 0 ? .red : .accentColor)
+            .controlSize(.large)
+            .disabled(items.isEmpty || model.cleaning || model.phase == .scanning)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
@@ -105,18 +119,45 @@ struct RecommendationsView: View {
     }
 
     private var confirmTitle: String {
-        "Очистить \(Plural.count(model.selectedCandidates.count, "объект", "объекта", "объектов")) (\(ByteFormat.string(model.selectedTotal)))?"
+        "Очистить \(Plural.count(pending.count, "объект", "объекта", "объектов"))?"
     }
 
-    private var confirmMessage: String {
-        let items = model.selectedCandidates
-        var lines: [String] = []
-        let high = items.filter { $0.category.risk == .high }.count
-        if high > 0 { lines.append("Высокий риск: \(Plural.count(high, "объект", "объекта", "объектов")) — проверьте их ещё раз.") }
-        let permanent = items.filter { $0.category.deletesPermanently }.count
-        if permanent > 0 { lines.append("Содержимое Корзины (\(permanent)) будет удалено окончательно.") }
-        lines.append("Остальное переместится в Корзину; отменить можно в «Истории».")
+    private func confirmMessage(_ items: [Candidate]) -> String {
+        let summary = CleanupSelection(items)
+        var lines = [summary.trashLine, summary.permanentLine].compactMap { $0 }
+        if summary.trashCount > 0 { lines.append("Перемещение в Корзину можно отменить через «Историю».") }
+        if summary.permanentCount > 0 { lines.append("Окончательное удаление нельзя отменить.") }
+        if items.contains(where: { $0.category.risk == .high && !$0.category.deletesPermanently }) {
+            lines.append("В списке есть файлы высокого риска. Проверьте их перед очисткой.")
+        }
         return lines.joined(separator: "\n")
+    }
+}
+
+private struct CleanupSelection {
+    let trashCount: Int
+    let permanentCount: Int
+    let trashBytes: Int64
+    let permanentBytes: Int64
+
+    init(_ items: [Candidate]) {
+        let permanent = items.filter { $0.category.deletesPermanently }
+        let trash = items.filter { !$0.category.deletesPermanently }
+        permanentCount = permanent.count
+        permanentBytes = permanent.reduce(0) { $0 + $1.size }
+        trashCount = trash.count
+        trashBytes = trash.reduce(0) { $0 + $1.size }
+    }
+
+    var trashLine: String? { trashCount > 0 ? "В Корзину · \(ByteFormat.string(trashBytes))" : nil }
+    var permanentLine: String? {
+        permanentCount > 0 ? "Удалится окончательно · \(ByteFormat.string(permanentBytes))" : nil
+    }
+
+    var action: String {
+        if permanentCount == 0 { return "Переместить в Корзину" }
+        if trashCount == 0 { return "Удалить окончательно" }
+        return "Очистить выбранное"
     }
 }
 
@@ -127,8 +168,10 @@ private struct CategoryCard: View {
     @State private var shown = 50
 
     var body: some View {
-        let paths = result.items.map(\.path)
-        let selectedCount = paths.filter { model.selected.contains($0) }.count
+        let available = result.items.filter(\.canConfirm)
+        let paths = available.map(\.path)
+        let marked = available.filter { model.selected.contains($0.path) }
+        let selectedCount = marked.count
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
                 Image(systemName: "chevron.right")
@@ -150,12 +193,13 @@ private struct CategoryCard: View {
                         .foregroundStyle(selectedCount == 0 ? Color.secondary : Color.accentColor)
                 }
                 .buttonStyle(.plain)
+                .disabled(paths.isEmpty)
                 .accessibilityLabel(selectedCount == paths.count ? "Снять выбор" : "Выбрать всё")
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
                         Text(result.category.title).font(.headline)
-                        RiskBadge(risk: result.category.risk)
+                        RiskBadge(category: result.category)
                     }
                     Text(result.category.detail)
                         .font(.callout)
@@ -164,10 +208,13 @@ private struct CategoryCard: View {
                 }
                 Spacer(minLength: 12)
                 VStack(alignment: .trailing, spacing: 3) {
-                    Text(ByteFormat.string(result.total))
+                    Text(selectedCount > 0
+                         ? "Выбрано \(ByteFormat.string(marked.reduce(0) { $0 + $1.size }))"
+                         : "Всего \(ByteFormat.string(result.total))")
                         .font(.headline)
                         .monospacedDigit()
-                    Text("выбрано \(selectedCount) из \(paths.count)")
+                    Text(selectedCount > 0 ? "\(selectedCount) из \(result.items.count) · всего \(ByteFormat.string(result.total))"
+                                           : Plural.count(result.items.count, "объект", "объекта", "объектов"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
@@ -227,6 +274,8 @@ private struct CandidateRow: View {
             ))
             .labelsHidden()
             .toggleStyle(.checkbox)
+            .disabled(!item.canConfirm)
+            .help(item.canConfirm ? "Выбрать объект" : "Для выбора нужен полный снимок объекта. Просканируйте папку снова.")
             FileRowLabel(
                 name: item.name,
                 path: subtitle,

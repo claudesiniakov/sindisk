@@ -77,7 +77,9 @@ final class AppsModel {
             let found = await Task.detached(priority: .userInitiated) { uninstaller.files(for: app) }.value
             if Task.isCancelled || self.selectedID != app.id { return }
             self.files = found
-            self.checked = Set(found.map(\.path))
+            let hasOtherCopy = apps.contains { $0.id != app.id && $0.bundleID.caseInsensitiveCompare(app.bundleID) == .orderedSame }
+            self.checked = Set(found.filter { $0.canConfirm && $0.selectedByDefault && (!hasOtherCopy || $0.kind == .bundle) }
+                .map(\.path))
             self.filesLoading = false
         }
     }
@@ -93,26 +95,36 @@ final class AppsModel {
         runningApp(app)?.terminate()
     }
 
-    func uninstall(_ app: InstalledApp) {
+    func uninstall(_ app: InstalledApp, files confirmedFiles: [AppFile]) {
         guard let owner else { return }
-        if checked.contains(app.path), runningApp(app) != nil {
+        let removesBundle = confirmedFiles.contains { $0.path == app.path }
+        if removesBundle, runningApp(app) != nil {
             owner.notice = "«\(app.name)» сейчас запущено. Завершите приложение и повторите удаление."
             return
         }
-        let requests = files.filter { checked.contains($0.path) }
-            .map { CleanRequest(path: $0.path, size: $0.size, mode: .trash) }
-        let removesBundle = checked.contains(app.path)
+        let requests = confirmedFiles.compactMap { file -> CleanRequest? in
+            guard let identity = file.identity, !file.isDirectory || file.contents != nil else { return nil }
+            return CleanRequest(path: file.path, size: file.size, expectedIdentity: identity,
+                                expectedContents: file.contents)
+        }
+        guard requests.count == confirmedFiles.count else {
+            owner.notice = "Не удалось подтвердить все выбранные объекты. Обновите список файлов приложения и повторите."
+            return
+        }
         let title = removesBundle ? "Удаление «\(app.name)»" : "Остатки «\(app.name)»"
         owner.performClean(requests, title: title) { [weak self] session in
             guard let self else { return }
             let done = Set(session.records.filter { $0.status == .done }.map(\.originalPath))
             if done.contains(app.path) {
                 self.apps.removeAll { $0.id == app.id }
-                self.selectedID = nil
-                self.files = []
-            } else {
-                self.files.removeAll { done.contains($0.path) }
-                self.checked.subtract(done)
+            }
+            if self.selectedID == app.id {
+                if done.contains(app.path) {
+                    self.select(nil)
+                } else {
+                    self.files.removeAll { done.contains($0.path) }
+                    self.checked.subtract(done)
+                }
             }
         }
     }
@@ -148,13 +160,15 @@ final class DevToolsModel {
         }
     }
 
-    func clean(_ tool: DevTool, aggressive: Bool) {
+    func clean(_ tool: DevTool, aggressive: Bool, dockerEndpoint: String?) {
         guard running == nil else { return }
         running = tool
         let cleaner = cleaner
         let before = VolumeInfo.current()?.availableImportant ?? 0
         Task {
-            let result = await Task.detached(priority: .userInitiated) { cleaner.clean(tool, aggressive: aggressive) }.value
+            let result = await Task.detached(priority: .userInitiated) {
+                cleaner.clean(tool, aggressive: aggressive, dockerEndpoint: dockerEndpoint)
+            }.value
             let after = VolumeInfo.current()?.availableImportant ?? 0
             let freed = max(0, after - before)
             let record = CleanRecord(

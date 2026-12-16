@@ -40,6 +40,7 @@ public final class FileNode: Identifiable, @unchecked Sendable {
     public internal(set) var fileCount: Int
     public let modified: Date?
     public let accessed: Date?
+    public let identity: FileIdentity?
     public internal(set) var children: [FileNode] = []
     public internal(set) weak var parent: FileNode?
     public internal(set) var unreadable = false
@@ -52,7 +53,8 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         size: Int64 = 0,
         logicalSize: Int64 = 0,
         modified: Date? = nil,
-        accessed: Date? = nil
+        accessed: Date? = nil,
+        identity: FileIdentity? = nil
     ) {
         self.name = name
         self.isDirectory = isDirectory
@@ -63,6 +65,7 @@ public final class FileNode: Identifiable, @unchecked Sendable {
         self.fileCount = isDirectory ? 0 : 1
         self.modified = modified
         self.accessed = accessed
+        self.identity = identity
     }
 
     public var path: String {
@@ -72,6 +75,23 @@ public final class FileNode: Identifiable, @unchecked Sendable {
     }
 
     public var url: URL { URL(fileURLWithPath: path) }
+
+    /// Снимок вложенных объектов с путями относительно этой папки.
+    public func directorySnapshot() -> [String: FileIdentity]? {
+        TreeAccess.read { directorySnapshotUnlocked() }
+    }
+
+    func directorySnapshotUnlocked() -> [String: FileIdentity]? {
+        guard isDirectory, !unreadable else { return nil }
+        var snapshot: [String: FileIdentity] = [:]
+        var pending = children.map { ($0, $0.name) }
+        while let (entry, relativePath) = pending.popLast() {
+            guard !entry.unreadable, let identity = entry.identity else { return nil }
+            snapshot[relativePath] = identity
+            pending.append(contentsOf: entry.children.map { ($0, relativePath + "/" + $0.name) })
+        }
+        return snapshot
+    }
 
     public var displayName: String {
         parent == nil ? (name == "/" ? "Macintosh HD" : (name as NSString).lastPathComponent) : name

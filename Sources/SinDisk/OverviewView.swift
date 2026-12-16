@@ -82,7 +82,7 @@ private struct VolumeCard: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        Card(title: "Macintosh HD") {
+        Card(title: "Весь системный том") {
             if let v = model.volume {
                 let usedShare = Double(v.used) / Double(max(v.total, 1))
                 HStack(alignment: .center, spacing: 28) {
@@ -105,7 +105,7 @@ private struct VolumeCard: View {
                         Divider().gridCellColumns(2)
                         row("Занято", v.used, dot: .accentColor)
                         row("Свободно", v.available, dot: Color.secondary.opacity(0.3))
-                        row("Очищаемое", v.purgeable, dot: nil, quiet: true,
+                        row("Может освободить macOS", v.purgeable, dot: nil, quiet: true,
                             help: "Место, которое macOS освободит сама, когда оно понадобится (кэши, локальные снимки)")
                     }
                 }
@@ -120,7 +120,7 @@ private struct VolumeCard: View {
         GridRow {
             HStack(spacing: 8) {
                 Circle().fill(dot ?? .clear).frame(width: 8, height: 8)
-                Text(title).lineLimit(1).fixedSize()
+                Text(title).fixedSize(horizontal: false, vertical: true)
             }
             .foregroundStyle(quiet ? .secondary : .primary)
             .help(help)
@@ -137,7 +137,7 @@ private struct ScanCard: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        Card(title: "Анализ") {
+        Card(title: model.phase == .ready ? "Результат сканирования" : "Сканирование") {
             switch model.phase {
             case .idle:
                 Text("Просканируйте домашнюю папку или весь диск, чтобы увидеть, что занимает место.")
@@ -174,23 +174,25 @@ private struct ScanCard: View {
             case .ready:
                 if let root = model.root {
                     HStack(alignment: .firstTextBaseline) {
-                        Text(model.scanPath == model.home ? "Домашняя папка" : model.displayPath(model.scanPath))
+                        Text(scanScope(root.path, model: model))
                             .font(.title3.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                         Spacer()
-                        Text(ByteFormat.string(root.size))
+                        Text("Занято \(ByteFormat.string(root.size))")
                             .font(.title3.weight(.semibold))
                             .monospacedDigit()
+                            .fixedSize()
                     }
-                    Text("\(Plural.count(root.fileCount, "файл", "файла", "файлов")) · \(String(format: "%.1f", model.lastScanDuration)) с · недоступно папок: \(model.progress.unreadable)")
+                    Text(scanDetails(root))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 if model.analyzing {
                     ProgressView("Анализ…").controlSize(.small)
-                } else {
-                    Label("Безопасно освободить: \(ByteFormat.string(model.safeTotal))", systemImage: "leaf.fill")
+                } else if model.recommendedTotal > 0 {
+                    Label("Рекомендовано в Корзину · \(ByteFormat.string(model.recommendedTotal))", systemImage: "trash")
                         .font(.headline)
-                        .foregroundStyle(.green)
                 }
                 Spacer(minLength: 8)
                 HStack(spacing: 10) {
@@ -210,6 +212,17 @@ private struct ScanCard: View {
                 secondaryScanButtons
             }
         }
+    }
+
+    private func scanDetails(_ root: FileNode) -> String {
+        var details = [Plural.count(root.fileCount, "файл", "файла", "файлов")]
+        if model.lastScanDuration > 0 {
+            details.append(model.lastScanDuration.formatted(.number.precision(.fractionLength(1))) + " с")
+        }
+        if model.progress.unreadable > 0, !model.restoredFromCache {
+            details.append(Plural.count(model.progress.unreadable, "недоступная папка", "недоступные папки", "недоступных папок"))
+        }
+        return details.joined(separator: " · ")
     }
 
     /// Другие варианты сканирования — одинаковые кнопки на всю ширину.
@@ -285,7 +298,7 @@ private struct CategoryTiles: View {
                             Text(cat.category.title).font(.callout.weight(.semibold))
                             Text(ByteFormat.string(cat.total))
                                 .font(.title3.monospacedDigit())
-                            RiskBadge(risk: cat.category.risk)
+                            RiskBadge(category: cat.category)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(12)
@@ -342,9 +355,9 @@ private struct ChangesSummaryCard: View {
                         .font(.title)
                         .foregroundStyle(d > 0 ? Color.red : Color.green)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("С прошлого сканирования (\(b.date.formatted(.relative(presentation: .named))))")
+                        Text("\(scanScope(b.rootPath, model: model)) · сканирование \(b.date.formatted(.relative(presentation: .named)))")
                             .foregroundStyle(.secondary)
-                        Text(d == 0 ? "Без изменений" : (d > 0 ? "Занято больше на \(ByteFormat.string(d))" : "Освободилось \(ByteFormat.string(-d))"))
+                        Text(d == 0 ? "Размер без изменений" : (d > 0 ? "Размер увеличился на \(ByteFormat.string(d))" : "Размер уменьшился на \(ByteFormat.string(-d))"))
                             .font(.title3.weight(.semibold))
                     }
                     Spacer()
@@ -364,4 +377,11 @@ private struct ChangesSummaryCard: View {
             .buttonStyle(.plain)
         }
     }
+}
+
+@MainActor
+private func scanScope(_ path: String, model: AppModel) -> String {
+    if path == model.home { return "Домашняя папка" }
+    if path == "/" { return "Весь диск" }
+    return model.displayPath(path)
 }
